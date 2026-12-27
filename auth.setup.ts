@@ -9,6 +9,14 @@ setup('authenticate', async ({ page }) => {
 	invariant(process.env.EMAIL, 'You must provide an EMAIL');
 	invariant(process.env.PASSWORD, 'You must provide a PASSWORD');
 
+	// A challenge page can look like a missing login button. Never log OAuth query strings.
+	page.on('response', (response) => {
+		if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame() || response.status() < 400) return;
+		const { origin, pathname } = new URL(response.url());
+		const challenge = response.headers()['cf-mitigated'] === 'challenge' ? ' (Cloudflare challenge)' : '';
+		console.warn(`Login navigation: HTTP ${response.status()}${challenge} at ${origin}${pathname}`);
+	});
+
 	await page.goto('https://mods.paradoxplaza.com/');
 	await page.getByRole('button', { name: 'Decline' }).click();
 	await page.getByText('Log in').click();

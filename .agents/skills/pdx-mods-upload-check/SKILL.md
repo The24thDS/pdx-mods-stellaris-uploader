@@ -15,25 +15,33 @@ time — re-derive the whole path, not just the selector the log named.
 
 ## Daily loop
 
-Run from the repo root. A healthy pass costs ~20s.
+Run from the repo root in Bash. Test the **published uploader** that GitLab pulls. A checkout
+mounted over `/app` replaces its code and Playwright dependencies with the host's, and a cached
+login skips the part that GitLab runs from scratch.
+
+**Step 0 — pull and authenticate.** Stop on failure, before changing the version. Run the
+following setup in each new shell; pull and log in once per run.
 
 ```bash
-export DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}"   # step 0
-PW="mcr.microsoft.com/playwright:v$(node -p "require('@playwright/test/package.json').version")-jammy"
-```
-
-**Step 0 — daemon.** The repo targets Playwright 1.59.1, whose browsers need system
-dependencies that are not always present, so the test runs inside the `mcr.microsoft.com/playwright`
-image — the same one `Dockerfile` builds from. Point `DOCKER_HOST` at the daemon's socket: a
-system install uses the default above, a rootless install puts it under `XDG_RUNTIME_DIR`:
-
-```bash
+export DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}"
 _rootless="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 [ -S "$_rootless/docker.sock" ] && export DOCKER_HOST="unix://$_rootless/docker.sock"
-docker info >/dev/null || { echo "start your Docker daemon, then rerun"; exit 1; }
+IMAGE=ghcr.io/the24thds/pdx-mods-stellaris-uploader:latest
+pdx() {
+  docker run --rm -i -w /app -v "$PWD/.env:/app/.env:ro" \
+    -v "$PWD/test-mod:/app/test-mod:ro" -v "$PWD/.auth:/app/.auth" "$IMAGE" "$@"
+}
 ```
 
-Adjust that block if your daemon listens elsewhere; everything below it is portable.
+```bash
+docker pull "$IMAGE" || exit 1
+# Run the fresh auth project directly: yarn auth starts by deleting .auth, a mount point here.
+pdx yarn playwright test auth.setup.ts --reporter=line || exit 1
+```
+
+Done when authentication prints `1 passed`. The auth project starts without storage state
+and writes a new `.auth/user.json`. Mount `.env` so dotenv strips quotes; Docker's
+`--env-file` passes them verbatim.
 
 **Step 1 — bump the version.** PDX rejects a version number that already exists, so every run
 needs a fresh one. Derive it rather than writing one down — a literal version makes the second
@@ -43,39 +51,25 @@ already taken. The bump has to reach the archive too, or PDX reads a different v
 form was told:
 
 ```bash
-NEXT=$(docker run --rm -i -v "$PWD:/app" -w /app "$PW" \
-  node .agents/skills/pdx-mods-upload-check/scripts/bump-version.mjs)
+NEXT=$(pdx node .agents/skills/pdx-mods-upload-check/scripts/bump-version.mjs) || exit 1
 sed -i -E "s/^version=\"[0-9.]+\"/version=\"$NEXT\"/" test-mod/descriptor.mod
 (cd test-mod && zip -u mod.zip descriptor.mod >/dev/null && unzip -p mod.zip descriptor.mod)
 ```
 
 Done when the echoed descriptor shows `$NEXT` — on both the file and the archive.
 
-**Step 2 — authenticate.** Skip when `.auth/user.json` (host, gitignored) is fresh.
+**Step 2 — upload.** Keep the test timeout at 150s to surface stale selectors quickly.
 
 ```bash
-docker run --rm -v "$PWD:/app" -w /app "$PW" yarn auth --reporter=line
-```
-
-Pass only the bind mount: the mounted `.env` is read by `dotenv/config`, which strips quotes.
-`--env-file` hands values to Docker verbatim instead, and the quotes get typed into the login
-form, which rejects them with "Please type a valid email address".
-
-**Step 3 — upload.** The reduced `UPLOAD_TIMEOUT` sets the test timeout to 150s; the
-20-minute default is how a stale selector hides as "still running". `--reporter=line` keeps the
-run off the HTML report, which a container user often cannot write to inside a host-mounted
-checkout and which then fails with `EACCES` after the result is already known.
-
-```bash
-docker run --rm -e UPLOAD_TIMEOUT=120000 -v "$PWD:/app" -w /app "$PW" yarn start --reporter=line
+pdx env UPLOAD_TIMEOUT=120000 yarn start --reporter=line
 ```
 
 Done when the log prints `Step 0..4`, then `Mod uploaded!` and `1 passed`.
 
-**Step 4 — verify.** The mod page lags while a submission sits under review, so read the API:
+**Step 3 — verify.** The mod page lags while a submission sits under review, so read the API:
 
 ```bash
-docker run --rm -i -v "$PWD:/app" -w /app "$PW" node -e '
+pdx node -e '
 const { request } = require("playwright");
 (async () => {
   const c = await request.newContext({ storageState: ".auth/user.json" });
@@ -91,28 +85,31 @@ and `MOD VER.` while a submission is in review.
 
 ## When a step breaks
 
+If authentication fails, report it separately from upload-form drift. A Cloudflare challenge
+on the login domain can cause a timeout waiting for the cookie button. Check the HTTP status
+and Playwright version (`pdx yarn playwright --version`) before editing selectors. Stop if
+there is no authenticated session.
+
 1. **Read the failing step's name and call log** — it names the stale selector outright
    (`Step 2. Fill version tab` means the tab it clicked is gone).
 2. **Re-derive from the page.** Probe the live form and diff it against the table below:
    ```bash
-   docker run --rm -i -v "$PWD:/app" -w /app "$PW" \
-     node .agents/skills/pdx-mods-upload-check/scripts/probe-form.mjs
+   pdx node .agents/skills/pdx-mods-upload-check/scripts/probe-form.mjs
    ```
-   It dumps tab names, each panel's controls under the panel's heading, file inputs, and the
-   preview panel's buttons. The heading is how you spot that, say, the version fields moved
-   into "Mod Files". For anything visual, have it write `/app/test-results/x.png` — the repo is
-   mounted at `/app`, so the PNG is readable from the host.
+   Compare the tabs, panel controls, file inputs and preview buttons against the table.
 
    `bump-version.mjs` (step 1) and `probe-form.mjs` both read `.auth/user.json` and both take
    `MOD_ID`, `AUTH_FILE` and `MOD_FOLDER` from the environment, so they work against any mod.
-3. **Update `index.test.ts`**, then rerun from step 3.
+3. **Test local edits** with `IMAGE=pdx-uploader:check && docker build -t "$IMAGE" .`.
+   The `pdx` function now runs the rebuilt image. Repeat authentication for login changes,
+   or resume at step 2 for upload changes. Report a local fix separately from a published pass.
 4. **Choose the version number by how far the previous run got:**
    - failed before the publish click → nothing was submitted → **reuse the same number**
    - failed after publish, or a `pending publication` banner appeared → **bump before rerunning**
    - a submitted version later superseded by a newer submission silently vanishes from the
      list, leaving a gap in the numbering. That is normal.
 
-Done when the probe agrees with the table and step 3 prints `1 passed`.
+Done when the probe agrees with the table and step 2 prints `1 passed`.
 
 `probe-form.mjs` deliberately stops at the publish button and reports its label and disabled
 state. Publishing there submits a real version and **burns** that number — probe everything
