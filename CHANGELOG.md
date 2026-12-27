@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [2.0.2](https://github.com/The24thDS/pdx-mods-stellaris-uploader/compare/v2.0.1...v2.0.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **auth:** upgrade Playwright to restore fresh Paradox logins ([4251fb9](https://github.com/The24thDS/pdx-mods-stellaris-uploader/commit/4251fb98397217a4ef8830d2c6776c73f3067d9d))
+
 ## [2.0.1](https://github.com/The24thDS/pdx-mods-stellaris-uploader/compare/v2.0.0...v2.0.1) (2026-11-22)
 
 
